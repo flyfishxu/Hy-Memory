@@ -2692,7 +2692,7 @@ class HyMemoryClient:
             if hasattr(gs, '_execute') and hasattr(gs, '_available'):
                 if not gs._available:
                     return False
-                gs._execute(
+                await gs._run(
                     "MATCH (v:VdbRef {node_id: $nid}) DETACH DELETE v;",
                     {"nid": deleted_node_id},
                 )
@@ -7080,6 +7080,9 @@ class HyMemoryClient:
         )
 
         snapshot_lease = None
+        id_map: Dict[str, str] = {}
+        vector_ids: List[str] = []
+        graph_started = False
         try:
             from .models.memory import MemoryLayer, MemoryNode
 
@@ -7138,8 +7141,6 @@ class HyMemoryClient:
             logger.info(f"[clone] found {len(src_nodes)} nodes to clone")
 
             # 3. 深拷贝：第一遍——生成新 node_id，建完整映射表
-            id_map: Dict[str, str] = {}  # old_node_id → new_node_id
-
             for src_node in src_nodes:
                 id_map[src_node.node_id] = str(uuid.uuid4())
 
@@ -7186,6 +7187,9 @@ class HyMemoryClient:
                 new_nodes.append(new_node)
 
             # 5. 批量写入向量库
+            # Record ownership before submitting a batch: a backend can write
+            # only part of it before raising, without returning written_ids.
+            vector_ids = [node.node_id for node in new_nodes]
             written_ids = await self._vector_store.upsert_batch(new_nodes)
             logger.info(f"[clone] upsert_batch: {len(written_ids)} nodes written")
             written_id_set = set(written_ids)
@@ -7217,6 +7221,7 @@ class HyMemoryClient:
             # 6. 图数据库克隆（如启用）
             # 正确流程：从源 Graph 读节点 + 边，用 id_map 重映射后写入目标 Graph
             if self._graph_store is not None:
+                graph_started = True
                 graph_snapshot = source_snapshot.get("graph")
                 graph_import = getattr(
                     self._graph_store, "import_clone_snapshot", None,
@@ -7276,16 +7281,12 @@ class HyMemoryClient:
 
         except Exception as e:
             logger.error(f"[clone] failed: {e}", exc_info=True)
-            # 回滚：删除已写入 dst 的数据
-            try:
-                await self._vector_store.delete_by_metadata(user_id=dst_user_id)
-                delete_clauses = getattr(self._vector_store, "delete_retrieval_clauses_by_metadata", None)
-                if callable(delete_clauses):
-                    await delete_clauses(user_id=dst_user_id)
-                await self._purge_graph_data(dst_user_id)
-                logger.info(f"[clone] rollback: cleaned dst_user_id={dst_user_id}")
-            except Exception as rollback_err:
-                logger.warning(f"[clone] rollback failed: {rollback_err}")
+            # The destination may already contain another agent's memories or
+            # independent writes made since the empty check. Never purge it.
+            await self._rollback_clone(
+                vector_ids,
+                list(id_map.values()) if graph_started else [],
+            )
 
             return {
                 "success": False,
@@ -7297,6 +7298,38 @@ class HyMemoryClient:
         finally:
             if snapshot_lease is not None:
                 await self._release_clone_source_snapshot(snapshot_lease)
+
+    async def _rollback_clone(
+        self, vector_ids: List[str], graph_ids: List[str],
+    ) -> None:
+        """Best-effort cleanup of records owned by one failed clone attempt."""
+        delete_clauses = getattr(self._vector_store, "delete_retrieval_clauses", None)
+        for node_id in vector_ids:
+            # Keep cleanup independent across stores and IDs. One failed
+            # deletion must not leave every other clone record behind.
+            try:
+                if not await self._vector_store.delete(node_id):
+                    logger.debug("[clone] vector deletion unconfirmed for %s", node_id)
+            except Exception as error:
+                logger.warning("[clone] vector rollback failed for %s: %s", node_id, error)
+            if callable(delete_clauses):
+                try:
+                    await delete_clauses(node_id)
+                except Exception as error:
+                    logger.warning("[clone] clause rollback failed for %s: %s", node_id, error)
+
+        if self._graph_store is not None:
+            for node_id in graph_ids:
+                try:
+                    if not await self._graph_store.delete_node(node_id):
+                        logger.debug("[clone] graph deletion unconfirmed for %s", node_id)
+                except Exception as error:
+                    logger.warning("[clone] graph rollback failed for %s: %s", node_id, error)
+                try:
+                    if not await self._cleanup_graph_evidence(node_id):
+                        logger.debug("[clone] evidence deletion unconfirmed for %s", node_id)
+                except Exception as error:
+                    logger.warning("[clone] evidence rollback failed for %s: %s", node_id, error)
 
     # ================================================================
     # Clone Graph Helper
