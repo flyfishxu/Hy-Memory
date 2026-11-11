@@ -1,5 +1,6 @@
 """The same business-storage contract runs against SQLite and real PostgreSQL."""
 
+import json
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -186,6 +187,105 @@ def test_postgres_schema_probe_concurrent_initialization_and_no_sqlite(repositor
     repos[0].upsert_experience(memory("one"))
     assert repos[1].get_experience("one", "u1") is not None
     assert not list(tmp_path.rglob("*.db"))
+
+
+@pytest.mark.parametrize("intervening_round", [False, True])
+def test_chain_repeated_instruction_keeps_distinct_versions(
+    repositories, tmp_path, monkeypatch, intervening_round,
+):
+    cfg, _, opened = repositories
+    repository = create_chain_repository(cfg, str(tmp_path / "chain"), "u1|repo", 20)
+    opened.append(repository)
+    chain = HyCodeMem(str(tmp_path / "chain"), repository=repository)
+    # Separate commits may have the same second-resolution author date.
+    # Neither the instruction nor its timestamp identifies an observe call.
+    monkeypatch.setattr(chain, "_round_time", lambda meta: 1000.0)
+    instructions = ["Fix the calculation."]
+    if intervening_round:
+        instructions.append("Use the alternate algorithm.")
+    instructions.append("Fix the calculation.")
+    for value, said in enumerate(instructions, 1):
+        text = (
+            f"user: {said}\nassistant:\ndiff --git a/a.py b/a.py\n"
+            f"--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@ def f\n"
+            f"-return {value - 1}\n+return {value}\n"
+        )
+        assert chain.observe(text, {"branch": "fix/calculation"}) == 1
+
+    tid = repository.threads_by_branch("fix/calculation")[0][0]
+    rounds = repository.rounds_for_thread(tid)
+    assert [row[0] for row in rounds] == list(range(1, len(instructions) + 1))
+    assert [row[1] for row in rounds] == instructions
+    assert [row[3] for row in rounds] == [1000.0] * len(instructions)
+    for value, row in enumerate(rounds, 1):
+        assert row[2].count("@@") == 2
+        assert f"+return {value}\n" in row[2]
+    assert chain.stats()["rounds"] == len(instructions)
+    block, used = chain.decorate([
+        {"statement": "fix/calculation f", "files": ["a.py"], "branch": "fix/calculation"},
+    ])
+    assert used == [0]
+    assert f"第{len(instructions)}版" in block
+    assert block.index(f"return {len(instructions)}") > block.index("当前代码")
+
+
+def test_chain_groups_hunks_only_within_one_observation(repositories, tmp_path):
+    cfg, _, opened = repositories
+    repository = create_chain_repository(cfg, str(tmp_path / "chain"), "u1|repo", 20)
+    opened.append(repository)
+    chain = HyCodeMem(str(tmp_path / "chain"), repository=repository)
+    patch = (
+        "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+        "@@ -1 +1 @@ def f\n-left = 0\n+left = 1\n"
+        # Different symbols can still resolve to the same overlapping thread.
+        "@@ -8 +8 @@ def inner\n-right = 0\n+right = 1\n"
+        "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n"
+        "@@ -1 +1 @@ def g\n-other = 0\n+other = 1\n"
+    )
+    text = "user: Update the calculation.\nassistant:\n" + patch
+    for _ in range(2):
+        assert chain.observe(text, {"branch": "fix/calculation"}) == 3
+    threads = repository.threads_by_branch("fix/calculation")
+    assert len(threads) == 2
+    assert chain.stats()["rounds"] == 4
+    for tid, file, *_ in threads:
+        rounds = repository.rounds_for_thread(tid)
+        assert [row[0] for row in rounds] == [1, 2]
+        for row in rounds:
+            if file == "a.py":
+                assert row[2].count("@@") == 4
+                assert row[2].index("+left = 1") < row[2].index("+right = 1")
+                assert json.loads(row[4]) == ["left = 1", "right = 1"]
+            else:
+                assert row[2].count("@@") == 2
+                assert json.loads(row[4]) == ["other = 1"]
+
+
+def test_chain_grouped_append_rolls_back_on_failure(repositories, tmp_path, monkeypatch):
+    cfg, _, opened = repositories
+    repository = create_chain_repository(cfg, str(tmp_path / "chain"), "u1|repo", 20)
+    opened.append(repository)
+    chain = HyCodeMem(str(tmp_path / "chain"), repository=repository)
+    append = repository.add_round
+    calls = []
+
+    def fail_second(tid, said, patch, at=None):
+        calls.append(tid)
+        if len(calls) == 2:
+            raise RuntimeError("append failed")
+        append(tid, said, patch, at)
+
+    monkeypatch.setattr(repository, "add_round", fail_second)
+    text = "user: Update both files.\nassistant:\n" + "".join(
+        f"diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n"
+        "@@ -1 +1 @@ def f\n-return 0\n+return 1\n"
+        for file in ("a.py", "b.py")
+    )
+    with pytest.raises(RuntimeError, match="append failed"):
+        chain.observe(text, {"branch": "fix/calculation"})
+    assert len(calls) == 2
+    assert repository.stats()["threads"] == 0
+    assert repository.stats()["rounds"] == 0
 
 
 def test_postgres_concurrent_chain_append(repositories, tmp_path):

@@ -198,6 +198,7 @@ class HyCodeMem:
 
         with self._repository.transaction():
             n = 0
+            hunks_by_thread = collections.defaultdict(list)
             for file, symbol, lo, hi, hunk in self._split_hunks(patch):
                 if meta.get("file") and file != meta["file"] and not meta.get("_multi"):
                     pass  # meta.file 只是提示, 不做过滤 —— 一轮可能真的改了多个文件
@@ -208,7 +209,10 @@ class HyCodeMem:
                 tid = self._upsert_thread(branch, file, symbol, lo, hi,
                                           by_symbol=_SYNTH_MARK in hunk,
                                           pkey=meta.get("pkey") or "")
-                self._add_round(tid, said, hunk, at=self._round_time(meta))
+                # A version is one observe call, not one hunk or one distinct
+                # instruction. Group by the resolved thread so repeated wording
+                # in a later call cannot rewrite an earlier version.
+                hunks_by_thread[tid].append(hunk)
                 # body: 这一轮改完后那段代码的完整样子(含未被改动的行)。每轮覆写 →
                 # 灌完留下的是**最后一版**的全文, 正是 _body_at 需要的那一版。
                 # 取不到就不动(老 body 保留 / 一直为空), 绝不因为它失败而丢掉这一轮。
@@ -220,6 +224,10 @@ class HyCodeMem:
                     if _b:
                         self._repository.set_body(tid, _b)
                 n += 1
+            if hunks_by_thread:
+                at = self._round_time(meta)
+                for tid, hunks in hunks_by_thread.items():
+                    self._add_round(tid, said, "\n".join(hunks), at=at)
         return n
 
     def _pass_gate(self, text, meta):

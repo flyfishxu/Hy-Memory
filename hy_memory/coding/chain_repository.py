@@ -127,34 +127,16 @@ class RelationalChainRepository:
             (self.owner, branch, file, symbol, pkey, lo, hi, time.time()))
 
     def add_round(self, tid, said, patch, at=None):
-        """seq = 该 thread 已有 round 数 + 1。纯计数, 不做任何 diff 比对。
+        """Append one version, with its original event time when available.
 
-        at = 这一轮**真实发生**的时间(不是灌库时间)。事后灌库时 time.time() 全挤在几秒内,
-        注入块里就成了一排 "+0秒", 毫无信息量。
-
-        ⚠️ **同一轮的多个 hunk 必须合进同一版, 不能各记一版。**
-        一轮对话常同时改一个函数的多处(签名 + 中段 + 返回), _hunks 切出 N 个 hunk,
-        原来每个 hunk 走一次 _add_round → 同一句 said 被记成 N 版。
-        后果: "第N版"的语义被污染, 注入块里出现一排内容不同、说明词完全相同的版本,
-        既挤预算又让 agent 数不清"最开始那版"到底是哪版。
-        做法: 同 thread + 同 said 已存在时, 把新 hunk **追加进那一版的 patch**, 不新增 seq。
+        The caller groups one observation's hunks before calling this method.
+        Repeated instructions in separate observations are distinct versions,
+        even when their text or timestamps match.
         """
         if self.branch_for_thread(tid) is None:
             raise ValueError("Version thread does not belong to this owner")
-        row = self._execute(
-            "SELECT id, seq, patch, adds FROM round WHERE thread_id=? AND said=? ORDER BY seq DESC LIMIT 1",
-            (tid, said)).fetchone()
         new_adds = [ln[1:] for ln in patch.split("\n")
                     if ln.startswith("+") and not ln.startswith("+++") and ln[1:].strip()]
-        if row:
-            rid, seq, old_patch, old_adds_j = row
-            merged_patch = (old_patch or "") + ("\n" if old_patch else "") + patch
-            old_adds = json.loads(old_adds_j or "[]")
-            adds = list(dict.fromkeys([a.strip() for a in old_adds]
-                                      + [a.strip() for a in new_adds]))
-            self._execute("UPDATE round SET patch=?, adds=? WHERE id=?",
-                            (merged_patch, json.dumps(adds, ensure_ascii=False), rid))
-            return
         seq = self._execute("SELECT COUNT(*) FROM round WHERE thread_id=?",
                               (tid,)).fetchone()[0] + 1
         # 去重但保序 —— 同一轮里重复的 return/赋值行白占预算
