@@ -263,7 +263,6 @@ class FaissVectorStore(VectorStoreBase):
                         self._next_idx += 1
                         self._idx_to_id[idx] = point_id
                         self._data[point_id]["idx"] = idx
-                        self._data[point_id]["embedding"] = list(new_embedding)
                     for k, v in updates.items():
                         self._data[point_id]["payload"][k] = v
                     self._persist()
@@ -477,10 +476,8 @@ class FaissVectorStore(VectorStoreBase):
                     entry = self._data.get(point_id)
                     if entry is None:
                         continue
-                    embedding = entry.get("embedding")
-                    if embedding:
-                        out[nid] = list(embedding)
-                        continue
+                    # The index is authoritative. Legacy payload edits may have
+                    # persisted a cached embedding that later updates did not refresh.
                     idx = entry.get("idx")
                     if (
                         idx is None

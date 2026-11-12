@@ -55,3 +55,48 @@ def test_get_embeddings_reconstructs_upserted_and_updated_vectors(tmp_path):
             await store.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("legacy_cache", [False, True])
+def test_embedding_replacement_after_payload_edit_uses_current_vector(
+    tmp_path, reopen, legacy_cache,
+):
+    async def _run():
+        config = _config(tmp_path)
+        store = FaissVectorStore(config)
+        await store.initialize()
+        try:
+            node = MemoryNode(
+                user_id="u1", agent_id="a1", session_id="s1",
+                layer=MemoryLayer.L2_FACT, content="original",
+                embedding=[1.0, 0.0, 0.0, 0.0],
+            )
+            await store.upsert(node)
+            assert await store.update_payload(node.node_id, {
+                "content": "edited", "embedding": [0.0, 1.0, 0.0, 0.0],
+            })
+            if legacy_cache:
+                # Older SDK versions persisted this redundant vector on edits.
+                point_id = store._node_id_to_point_id(node.node_id)
+                store._data[point_id]["embedding"] = [0.0, 1.0, 0.0, 0.0]
+            replacement = [0.0, 0.0, 1.0, 0.0]
+            assert await store.update_embedding(node.node_id, replacement)
+            if reopen:
+                await store.close()
+                store = FaissVectorStore(config)
+                await store.initialize()
+            listed = await store.list_by_user(user_id="u1")
+            assert listed[0].embedding == pytest.approx(replacement)
+            got = await store.get_embeddings([node.node_id])
+            assert got[node.node_id] == pytest.approx(replacement)
+            from hy_memory.pipelines.reader_base import BaseReadPipeline
+
+            similarities = await BaseReadPipeline._candidate_similarities(
+                store, [node.node_id], replacement,
+            )
+            assert similarities[node.node_id] == pytest.approx(1.0)
+        finally:
+            await store.close()
+
+    asyncio.run(_run())
